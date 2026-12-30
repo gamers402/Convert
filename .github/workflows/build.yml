@@ -1,0 +1,93 @@
+name: Windows app
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - id: version
+        shell: bash
+        run: echo "version=$(python -c 'import converter; print(converter.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Convert everything into everything
+        run: python -m pytest -n auto --durations 10
+
+      - name: Build the app
+        run: pyinstaller --noconfirm packaging/convert.spec
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc /Qp "/DVersion=${{ steps.version.outputs.version }}" packaging\installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item dist\Convert-Setup.exe | Format-Table Name, Length
+
+      - name: Install it like a person would
+        shell: pwsh
+        run: |
+          Start-Process -Wait dist\Convert-Setup.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=dist\install.log"
+          $exe = "$env:LOCALAPPDATA\Programs\Convert\Convert.exe"
+          if (-not (Test-Path $exe)) { Get-Content dist\install.log -Tail 40; exit 1 }
+          "CONVERT_EXE=$exe" >> $env:GITHUB_ENV
+      - name: Test the installed app
+        env:
+          SCREENSHOT: dist\screenshot.png
+        run: python -m pytest tests/test_frozen.py -n 2 --durations 5
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Convert-Setup
+          path: dist/Convert-Setup.exe
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshot
+          path: dist/screenshot.png
+          if-no-files-found: ignore
+
+  # Once a new version number reaches main, it goes on the Releases page.
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Convert-Setup
+      - run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is already out. Raise the version in converter/__init__.py to release again."
+          else
+            gh release create "$TAG" Convert-Setup.exe --target "$GITHUB_SHA" --title "Convert ${TAG#v}" --generate-notes
+          fi
